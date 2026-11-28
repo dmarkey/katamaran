@@ -1,0 +1,14 @@
+server: https://vikunja.nikola.wtf
+project_id: 5
+project_identifier: KAT
+view_id: 20
+buckets:
+    todo: 19
+    in_progress: 20
+    in_review: 22
+    done: 21
+    scrapped: 23
+bot:
+    username: bot-katamaran
+    user_id: 5
+frontend_url: https://vikunja.nikola.wtf/
