@@ -231,6 +231,14 @@ impl Daemon {
                 value(serde_json::to_value(v))
             }
             Call::Stats => value(serde_json::to_value(self.stats())),
+            Call::Pause => {
+                let r = self.pause().map_err(failed)?;
+                value(serde_json::to_value(r))
+            }
+            Call::Resume => {
+                self.resume().map_err(failed)?;
+                value(serde_json::to_value(self.status()))
+            }
             Call::Version => value(serde_json::to_value(self.status().versions)),
             Call::Shutdown => Ok(Value::Null),
             Call::MachineList => {

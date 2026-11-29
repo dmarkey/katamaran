@@ -140,6 +140,88 @@ impl Daemon {
         self.start()
     }
 
+    /// The running session's control channel, or why there is none.
+    fn running_control(&self) -> Result<mpsc::Sender<Control>, String> {
+        let g = self.lock();
+        if g.state != VmState::Running {
+            return Err(format!("the VM is {}", g.state.as_str()));
+        }
+        g.control
+            .clone()
+            .ok_or_else(|| "the VM is not running".to_string())
+    }
+
+    /// `kat pause`: have the guest give back memory, then freeze the vCPUs.
+    /// A reclaim that fails or takes too long only skips the memory step; the
+    /// pause still happens.
+    pub fn pause(&self) -> Result<PauseResult, String> {
+        self.pause_with_timeouts(RECLAIM_TIMEOUT, PAUSE_TIMEOUT)
+    }
+
+    pub(super) fn pause_with_timeouts(
+        &self,
+        reclaim_timeout: Duration,
+        pause_timeout: Duration,
+    ) -> Result<PauseResult, String> {
+        let _op = self.pause_op.lock().unwrap_or_else(|e| e.into_inner());
+        let control = self.running_control()?;
+        if self.lock().run.as_ref().is_some_and(|r| r.paused) {
+            return Ok(PauseResult::default());
+        }
+        let t = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let (reclaimed_bytes, reclaim_error) = if control.send(Control::Reclaim(tx)).is_err() {
+            (None, Some("the VM is not running".to_string()))
+        } else {
+            match rx.recv_timeout(reclaim_timeout) {
+                Ok(Ok(bytes)) => (Some(bytes), None),
+                Ok(Err(e)) => (None, Some(e)),
+                Err(_) => (
+                    None,
+                    Some(format!("no reply in {}s", reclaim_timeout.as_secs())),
+                ),
+            }
+        };
+        if let Some(e) = &reclaim_error {
+            dlog!("pause: reclaim skipped: {e}");
+        }
+        let (tx, rx) = mpsc::channel();
+        control
+            .send(Control::Pause(tx))
+            .map_err(|_| "the VM is not running".to_string())?;
+        rx.recv_timeout(pause_timeout)
+            .map_err(|_| format!("the VM did not pause in {}s", pause_timeout.as_secs()))??;
+        if let Some(r) = self.lock().run.as_mut() {
+            r.paused = true;
+        }
+        dlog!("paused in {} ms", t.elapsed().as_millis());
+        Ok(PauseResult {
+            reclaimed_bytes,
+            reclaim_error,
+        })
+    }
+
+    /// `kat resume`: thaw a `kat pause` and resync the guest clock.
+    pub fn resume(&self) -> Result<(), String> {
+        self.resume_with_timeout(PAUSE_TIMEOUT)
+    }
+
+    pub(super) fn resume_with_timeout(&self, pause_timeout: Duration) -> Result<(), String> {
+        let _op = self.pause_op.lock().unwrap_or_else(|e| e.into_inner());
+        let control = self.running_control()?;
+        let (tx, rx) = mpsc::channel();
+        control
+            .send(Control::Resume(tx))
+            .map_err(|_| "the VM is not running".to_string())?;
+        rx.recv_timeout(pause_timeout)
+            .map_err(|_| format!("the VM did not resume in {}s", pause_timeout.as_secs()))??;
+        if let Some(r) = self.lock().run.as_mut() {
+            r.paused = false;
+        }
+        dlog!("resumed");
+        Ok(())
+    }
+
     /// The Mac is going to sleep or woke up: tell the running VM and wait
     /// until it handled it, so a pause happens before the Mac sleeps.
     pub(super) fn power(&self, event: PowerEvent) {

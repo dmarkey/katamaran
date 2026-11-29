@@ -11,6 +11,7 @@ mod net;
 pub mod nfs;
 mod ports;
 mod reaper;
+mod reclaim;
 mod relay;
 mod service;
 mod shutdown;
@@ -572,6 +573,7 @@ fn control_loop(
                 }
             }
             Msg::Trim => trim::start_once(notifier.clone()),
+            Msg::Reclaim => reclaim::start_once(notifier.clone()),
             Msg::Ping { seq } => notifier.send(&Msg::Pong { seq }),
             Msg::StatsRequest => notifier.send(&Msg::Stats(stats::read())),
             Msg::FsEvents(events) => {

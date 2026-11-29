@@ -15,7 +15,7 @@ pub mod k8s;
 pub mod machine;
 pub mod vm_exec;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// vsock port the guest dials on the host (CID 2) for the control channel.
 pub const CONTROL_PORT: u32 = 1024;
 /// Guest vsock port where the agent serves the Docker API (relayed to
@@ -136,6 +136,16 @@ pub enum Msg {
     /// Guest → host: a trim finished; `bytes` is what the file system
     /// reported as trimmed, or `error` says why it failed.
     TrimDone {
+        bytes: u64,
+        error: String,
+    },
+    /// Host → guest: give back as much memory as possible before a pause:
+    /// write back dirty pages, drop the page cache, compact, and wait for free
+    /// page reporting to return the freed blocks to the Mac.
+    Reclaim,
+    /// Guest → host: a reclaim finished; `bytes` is how much `MemFree` grew,
+    /// or `error` says why it failed.
+    ReclaimDone {
         bytes: u64,
         error: String,
     },
@@ -292,6 +302,8 @@ mod kind {
     pub const STATS: u16 = 0x402;
     pub const TRIM: u16 = 0x501;
     pub const TRIM_DONE: u16 = 0x502;
+    pub const RECLAIM: u16 = 0x503;
+    pub const RECLAIM_DONE: u16 = 0x504;
     pub const AUTO_FORWARD_ADD: u16 = 0x601;
     pub const AUTO_FORWARD_REMOVE: u16 = 0x602;
     pub const LOOPBACK_PORT_ADD: u16 = 0x603;
@@ -408,6 +420,12 @@ impl Msg {
                 checked_put_str(&mut buf, error)?;
                 kind::TRIM_DONE
             }
+            Msg::Reclaim => kind::RECLAIM,
+            Msg::ReclaimDone { bytes, error } => {
+                put_u64(&mut buf, *bytes);
+                checked_put_str(&mut buf, error)?;
+                kind::RECLAIM_DONE
+            }
             Msg::StatsRequest => kind::STATS_REQUEST,
             Msg::Stats(st) => {
                 put_u64(&mut buf, st.mem_total_kib);
@@ -507,6 +525,11 @@ impl Msg {
             }
             kind::TRIM => Msg::Trim,
             kind::TRIM_DONE => Msg::TrimDone {
+                bytes: r.u64()?,
+                error: r.string()?,
+            },
+            kind::RECLAIM => Msg::Reclaim,
+            kind::RECLAIM_DONE => Msg::ReclaimDone {
                 bytes: r.u64()?,
                 error: r.string()?,
             },
@@ -754,6 +777,11 @@ mod tests {
             Msg::Trim,
             Msg::TrimDone {
                 bytes: 5 << 30,
+                error: String::new(),
+            },
+            Msg::Reclaim,
+            Msg::ReclaimDone {
+                bytes: 512 << 20,
                 error: String::new(),
             },
             Msg::StatsRequest,

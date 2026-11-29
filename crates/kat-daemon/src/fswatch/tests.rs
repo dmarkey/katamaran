@@ -802,3 +802,63 @@ fn dropped_and_wrapped_events_rescan_each_node_at_most_once() {
         [op(1, "added", FsOp::Create), op(32, "added", FsOp::Create)]
     );
 }
+
+#[test]
+fn fswatch_survives_saturated_control_queue_while_paused_and_resumes_delivery() {
+    let t = Tmp::new("paused-queue");
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let c = Control::new(&a).unwrap();
+    crate::lifecycle::tests::fill_valid_control_queue(&c);
+    c.set_paused(true);
+
+    let w = Watcher::start(vec![("/g".into(), t.0.clone())], c.clone());
+    w.handle(Msg::FsWatch {
+        id: 1,
+        dir: true,
+        path: "/g".into(),
+    });
+    std::thread::sleep(Duration::from_millis(60));
+
+    // Trigger events while paused and control queue is full: watcher must not exit.
+    fs::write(t.0.join("during_pause"), "x").unwrap();
+    w.queue
+        .push_fs(vec![ev(&t.0, "during_pause", flag::ITEM_CREATED)]);
+    std::thread::sleep(Duration::from_millis(60));
+
+    // Also exercise unpaused `TimedOut` while queue is full before draining.
+    c.set_paused(false);
+    fs::write(t.0.join("during_timeout"), "x").unwrap();
+    w.queue
+        .push_fs(vec![ev(&t.0, "during_timeout", flag::ITEM_CREATED)]);
+    std::thread::sleep(Duration::from_millis(2300));
+
+    // Drain peer socket and verify watcher is still alive for new file events.
+    let (tx_seen, rx_seen) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        while let Ok(Some(msg)) = read_msg(&mut b) {
+            if let Msg::FsEvents(evs) = msg {
+                for e in evs {
+                    if e.name == "after_resume" {
+                        let _ = tx_seen.send(());
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    // Wait briefly for the saturated queue to drain once `reader` starts reading.
+    std::thread::sleep(Duration::from_millis(100));
+    fs::write(t.0.join("after_resume"), "x").unwrap();
+    w.queue
+        .push_fs(vec![ev(&t.0, "after_resume", flag::ITEM_CREATED)]);
+
+    assert!(
+        rx_seen.recv_timeout(Duration::from_secs(3)).is_ok(),
+        "fswatch thread exited during saturated pause/timeout instead of staying alive"
+    );
+
+    w.stop();
+    drop((a, c));
+    reader.join().unwrap();
+}

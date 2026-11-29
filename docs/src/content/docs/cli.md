@@ -35,6 +35,26 @@ Stop the VM and start it again so saved configuration changes take effect.
 kat restart [--timeout <SECONDS>]
 ```
 
+### `kat pause`
+
+Give the guest's spare memory back to macOS, then freeze the VM until `kat resume`. The guest writes back dirty pages, drops its page cache, and compacts memory, and free page reporting returns the freed blocks before the vCPUs freeze. Nothing in the VM runs while it is paused: containers, Kubernetes, and published ports stop answering, but their state and open connections are kept.
+
+```sh
+kat pause
+```
+
+The command prints how long the pause took, how much memory the guest gave back, and the VM process's footprint before and after. If the memory step fails or takes longer than 20 seconds, the VM is paused anyway. A paused VM stays paused across macOS sleep and wake, even with `pause_on_sleep` on. Pausing a paused VM does nothing.
+
+### `kat resume`
+
+Run a paused VM again and resync the guest clock to the Mac's.
+
+```sh
+kat resume
+```
+
+Resuming a running VM does nothing.
+
 ### `kat status`
 
 Print the VM state, CPU and memory limits, Docker status, NFS mount path, and forwarded ports.

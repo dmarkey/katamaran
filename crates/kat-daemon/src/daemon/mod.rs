@@ -26,8 +26,8 @@ use serde_json::Value;
 
 use crate::api::{
     self, Call, ConfigView, DaemonInfo, DockerInfo, DockerState, K8sStatus, LogChunk, LogSource,
-    LogsParams, MountInfo, Port, PortError, Request, Response, RpcError, Sample, StatsResult,
-    Status, Versions, VmInfo,
+    LogsParams, MountInfo, PauseResult, Port, PortError, Request, Response, RpcError, Sample,
+    StatsResult, Status, Versions, VmInfo,
 };
 use crate::config::{Config, Host, WireConfig};
 use crate::power::{self, PowerEvent};
@@ -48,12 +48,16 @@ mod status;
 mod tests;
 mod vm;
 
-pub use status::{timestamp, unix_ms};
+pub use status::{proc_usage, timestamp, unix_ms};
 /// How often the daemon samples the guest's and the VM process's usage.
 pub const STATS_INTERVAL: Duration = Duration::from_secs(2);
 /// Five minutes of samples.
 const STATS_HISTORY: usize = 150;
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `kat pause` waits for the guest to give back memory.
+const RECLAIM_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long `kat pause` and `kat resume` wait for the vCPUs.
+const PAUSE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const PROGRESS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const KUBECONFIG_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -228,6 +232,8 @@ pub struct Daemon {
     /// Serializes Kubernetes start/stop/reset/toggle operations so rapid
     /// preference changes cannot race or overwrite newer user choices.
     k8s_op: Mutex<()>,
+    /// Serializes [`Self::pause`] and [`Self::resume`] across concurrent RPC callers.
+    pause_op: Mutex<()>,
     changed: Condvar,
     started: SystemTime,
     launchd_label: Option<String>,
@@ -322,6 +328,8 @@ struct Run {
     requested: Instant,
     kernel: Option<String>,
     vm_pid: Option<u32>,
+    /// Frozen by `kat pause` (cleared by `kat resume` or a new session).
+    paused: bool,
     boot: Option<Duration>,
     booted_at: Option<Instant>,
     docker: DockerState,
@@ -350,6 +358,7 @@ impl Run {
             requested: Instant::now(),
             kernel: None,
             vm_pid: None,
+            paused: false,
             boot: None,
             booted_at: None,
             docker: DockerState::Starting,
@@ -424,6 +433,7 @@ impl Daemon {
             config_lock: Mutex::new(()),
             k8s: Mutex::new(K8sRuntime::default()),
             k8s_op: Mutex::new(()),
+            pause_op: Mutex::new(()),
             changed: Condvar::new(),
             started: SystemTime::now(),
             launchd_label: std::env::var("XPC_SERVICE_NAME")
@@ -460,6 +470,7 @@ impl Daemon {
             config_lock: Mutex::new(()),
             k8s: Mutex::new(K8sRuntime::default()),
             k8s_op: Mutex::new(()),
+            pause_op: Mutex::new(()),
             changed: Condvar::new(),
             started: SystemTime::now(),
             launchd_label: None,
