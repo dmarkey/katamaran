@@ -137,6 +137,10 @@ pub fn published_loopback(
     out
 }
 
+/// Automatic forwards skip privileged ports; only explicit `-p` published
+/// loopback ports may bind below this threshold.
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
+
 /// The routes for every auto-forwardable port. `namespaces` is in the order
 /// they were first seen; `current` keeps a port with its owner while that
 /// owner still listens. `loopback` ([`published_loopback`]) are `-p` ports
@@ -149,7 +153,7 @@ pub fn plan(
     current: &BTreeMap<u16, Route>,
 ) -> BTreeMap<u16, Route> {
     let route = |ns: &Namespace, port: u16| -> Option<Route> {
-        if root.contains(&port) || loopback.contains_key(&port) {
+        if port < FIRST_UNPRIVILEGED_PORT || root.contains(&port) || loopback.contains_key(&port) {
             return None;
         }
         let mapped = ns.addrs.iter().any(|a| published.contains(&(*a, port)))
@@ -416,6 +420,41 @@ mod tests {
                     Route {
                         ns: 2,
                         target: sa("[::1]:9000")
+                    }
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn skips_privileged_container_ports_while_keeping_published_loopback() {
+        let a = ns(
+            1,
+            "172.17.0.2",
+            &[
+                l("0.0.0.0", 80),
+                l("0.0.0.0", 443),
+                l("0.0.0.0", 1023),
+                l("0.0.0.0", 1024),
+            ],
+        );
+        let lo = BTreeMap::from([(80, root_route("172.17.0.9:80"))]);
+        let p = plan(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &lo,
+            &[a],
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            p,
+            BTreeMap::from([
+                (80, root_route("172.17.0.9:80")),
+                (
+                    1024,
+                    Route {
+                        ns: 1,
+                        target: sa("127.0.0.1:1024")
                     }
                 ),
             ])
