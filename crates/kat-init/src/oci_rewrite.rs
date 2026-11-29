@@ -39,16 +39,15 @@ pub const MAX_TOTAL_METADATA_BYTES: usize = 16 << 20;
 /// pathological indexes cannot spin or exhaust PID 1 memory.
 const MAX_METADATA_BLOBS: usize = 64;
 
-/// Cap on the number of uncached individual content-store stat lookups
-/// (`Content.Info`) performed while walking a single image's descriptor graph.
-/// Absent index siblings are checked in bounded batches via
-/// [`BlobStore::batch_blob_sizes`] and do not consume this budget.
-const MAX_STAT_LOOKUPS: usize = 512;
+/// Cap on the number of uncached content-store stat lookups (`Content.Info`)
+/// performed while walking a single image's descriptor graph. Each uncached
+/// digest queried via [`BlobStore::batch_blob_sizes`] during prefetch also
+/// consumes one lookup from this budget.
+pub(crate) const MAX_STAT_LOOKUPS: usize = 512;
 
 /// Number of platform-eligible child digests (or leaf layers) prefetched per
-/// bounded batch presence query so absent siblings neither exhaust
-/// [`MAX_STAT_LOOKUPS`] nor force unnecessary lookups once an ideal baseline
-/// candidate is found.
+/// bounded batch presence query so trailing absent siblings are not queried
+/// once an ideal baseline candidate is found earlier in the index.
 const PREFETCH_BATCH_SIZE: usize = 64;
 
 /// Maximum OCI index nesting depth traversed per branch. Hitting this cap fails
@@ -479,6 +478,13 @@ struct WalkNotes {
     depth_err: Option<String>,
 }
 
+const MAX_SIZE_CACHE_ENTRIES: usize = MAX_STAT_LOOKUPS;
+
+enum PrefetchOutcome {
+    Ok,
+    BudgetExhausted(String),
+}
+
 /// Wrapper enforcing aggregate byte, metadata-blob, and stat-lookup caps across
 /// an image's descriptor graph walk, while caching per-digest stat results so
 /// each digest is queried at most once.
@@ -503,6 +509,12 @@ impl<'a, S: BlobStore> BudgetedStore<'a, S> {
         }
     }
 
+    fn cache_insert(&mut self, digest: &str, size: Option<u64>) {
+        if self.size_cache.len() < MAX_SIZE_CACHE_ENTRIES || self.size_cache.contains_key(digest) {
+            self.size_cache.insert(digest.to_string(), size);
+        }
+    }
+
     fn blob_size(&mut self, digest: &str) -> Result<StatOutcome, String> {
         if let Some(&cached) = self.size_cache.get(digest) {
             return Ok(StatOutcome::Size(cached));
@@ -514,14 +526,14 @@ impl<'a, S: BlobStore> BudgetedStore<'a, S> {
         }
         self.remaining_stats -= 1;
         let size = self.inner.blob_size(digest)?;
-        self.size_cache.insert(digest.to_string(), size);
+        self.cache_insert(digest, size);
         Ok(StatOutcome::Size(size))
     }
 
-    /// Populate `size_cache` for every uncached digest in `digests` using a
-    /// bounded batch presence query so absent siblings do not consume
-    /// `remaining_stats`.
-    fn prefetch_sizes(&mut self, digests: &[&str]) -> Result<(), String> {
+    /// Populate `size_cache` for uncached digests in `digests` up to
+    /// `remaining_stats` using a bounded batch presence query so total stat
+    /// RPCs stay strictly bounded by `MAX_STAT_LOOKUPS`.
+    fn prefetch_sizes(&mut self, digests: &[&str]) -> Result<PrefetchOutcome, String> {
         let mut seen = HashSet::new();
         let uncached: Vec<&str> = digests
             .iter()
@@ -529,14 +541,24 @@ impl<'a, S: BlobStore> BudgetedStore<'a, S> {
             .filter(|d| !self.size_cache.contains_key(*d) && seen.insert(*d))
             .collect();
         if uncached.is_empty() {
-            return Ok(());
+            return Ok(PrefetchOutcome::Ok);
         }
-        let present = self.inner.batch_blob_sizes(&uncached)?;
-        for digest in uncached {
-            let size = present.get(digest).copied();
-            self.size_cache.insert(digest.to_string(), size);
+        let take = uncached.len().min(self.remaining_stats);
+        if take > 0 {
+            let query = &uncached[..take];
+            self.remaining_stats -= take;
+            let present = self.inner.batch_blob_sizes(query)?;
+            for &digest in query {
+                let size = present.get(digest).copied();
+                self.cache_insert(digest, size);
+            }
         }
-        Ok(())
+        if uncached.len() > take {
+            return Ok(PrefetchOutcome::BudgetExhausted(format!(
+                "metadata walk exceeded {MAX_STAT_LOOKUPS}-lookup stat limit during prefetch"
+            )));
+        }
+        Ok(PrefetchOutcome::Ok)
     }
 
     fn is_read_exhausted(&self) -> bool {
@@ -1173,7 +1195,12 @@ fn walk_amd64_manifest<S: BlobStore>(
                     break;
                 }
                 let chunk_digests: Vec<&str> = chunk.iter().map(|c| c.digest.as_str()).collect();
-                store.prefetch_sizes(&chunk_digests)?;
+                let prefetch_res = store.prefetch_sizes(&chunk_digests)?;
+                if let PrefetchOutcome::BudgetExhausted(msg) = &prefetch_res
+                    && notes.budget_err.is_none()
+                {
+                    notes.budget_err = Some(msg.clone());
+                }
 
                 for child in chunk {
                     match store.blob_size(&child.digest)? {
@@ -1272,7 +1299,11 @@ fn resolve_leaf_manifest<S: BlobStore>(
         to_check.push(layer_digest);
     }
     for chunk in to_check.chunks(PREFETCH_BATCH_SIZE) {
-        store.prefetch_sizes(chunk)?;
+        if let PrefetchOutcome::BudgetExhausted(msg) = store.prefetch_sizes(chunk)?
+            && notes.budget_err.is_none()
+        {
+            notes.budget_err = Some(msg);
+        }
         for &digest in chunk {
             match store.blob_size(digest)? {
                 StatOutcome::Size(None) => return Ok(None),
@@ -1434,7 +1465,11 @@ fn resolve_native_leaf_manifest<S: BlobStore>(
         to_check.push(layer_digest);
     }
     for chunk in to_check.chunks(PREFETCH_BATCH_SIZE) {
-        store.prefetch_sizes(chunk)?;
+        if let PrefetchOutcome::BudgetExhausted(msg) = store.prefetch_sizes(chunk)?
+            && notes.budget_err.is_none()
+        {
+            notes.budget_err = Some(msg);
+        }
         for &digest in chunk {
             match store.blob_size(digest)? {
                 StatOutcome::Size(None) => return Ok(false),
@@ -2346,11 +2381,13 @@ mod tests {
         );
     }
 
-    /// Regression test: 511 distinct absent `linux/amd64` descriptors listed
-    /// before the only locally complete `linux/amd64` descriptor in an OCI
-    /// index must not exhaust `MAX_STAT_LOOKUPS` or return a budget error.
+    /// Regression test: 256 distinct absent `linux/amd64` descriptors (4
+    /// prefetch chunks, within `MAX_STAT_LOOKUPS`) listed before the only
+    /// locally complete `linux/amd64` descriptor in an OCI index succeed and
+    /// return the complete candidate (`> MAX_STAT_LOOKUPS` budget exhaustion
+    /// is covered by `prefetch_sizes_enforces_max_stat_lookups_and_bounds_cache`).
     #[test]
-    fn absent_eligible_siblings_do_not_exhaust_lookup_budget() {
+    fn absent_eligible_siblings_within_budget_find_complete_candidate() {
         let mut store = MemStore::new();
         let layer_d = store.insert_layer(b"complete-amd64-layer".to_vec());
         let cfg_d = store
@@ -2373,8 +2410,8 @@ mod tests {
             .unwrap(),
         );
 
-        let mut manifests = Vec::with_capacity(512);
-        for i in 0..511u64 {
+        let mut manifests = Vec::with_capacity(257);
+        for i in 0..256u64 {
             manifests.push(json!({
                 "mediaType": MT_OCI_MANIFEST,
                 "digest": format!("sha256:{i:064x}"),
@@ -2401,7 +2438,7 @@ mod tests {
         let PrepareRewrite::Ready(plan) =
             prepare_rewrite_from_store(&root_d, "arm64", &mut store).unwrap()
         else {
-            panic!("expected PrepareRewrite::Ready after 511 absent amd64 siblings");
+            panic!("expected PrepareRewrite::Ready after 256 absent amd64 siblings");
         };
         assert_eq!(plan.selected_platform, "linux/amd64");
         assert_eq!(plan.layer_digests, vec![layer_d]);
@@ -2414,6 +2451,52 @@ mod tests {
             "batch queries must stay bounded by PREFETCH_BATCH_SIZE ({PREFETCH_BATCH_SIZE}): {:?}",
             store.batch_sizes
         );
+    }
+
+    #[test]
+    fn prefetch_sizes_enforces_max_stat_lookups_and_bounds_cache() {
+        let mut store = MemStore::new();
+        let mut manifests = Vec::with_capacity(600);
+        for i in 0..600u64 {
+            manifests.push(json!({
+                "mediaType": MT_OCI_MANIFEST,
+                "digest": format!("sha256:{i:064x}"),
+                "size": 128,
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }));
+        }
+        let root_d = store.insert(
+            serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": MT_OCI_INDEX,
+                "manifests": manifests,
+            }))
+            .unwrap(),
+        );
+        let err = prepare_rewrite_from_store(&root_d, "arm64", &mut store).unwrap_err();
+        assert!(
+            err.contains(&MAX_STAT_LOOKUPS.to_string()),
+            "expected stat limit error mentioning {MAX_STAT_LOOKUPS}, got {err}"
+        );
+        let total_prefetched: usize = store.batch_sizes.iter().sum();
+        assert!(
+            total_prefetched <= MAX_STAT_LOOKUPS,
+            "prefetch queried {total_prefetched} digests > {MAX_STAT_LOOKUPS}"
+        );
+
+        // Also verify `BudgetedStore.size_cache` stays capped at MAX_SIZE_CACHE_ENTRIES.
+        let mut raw = MemStore::new();
+        let mut budgeted = BudgetedStore::new(
+            &mut raw,
+            MAX_TOTAL_METADATA_BYTES,
+            MAX_METADATA_BLOBS,
+            MAX_STAT_LOOKUPS * 2,
+        );
+        for i in 0..(MAX_SIZE_CACHE_ENTRIES + 50) {
+            let d = format!("sha256:{i:064x}");
+            assert!(budgeted.blob_size(&d).is_ok());
+        }
+        assert!(budgeted.size_cache.len() <= MAX_SIZE_CACHE_ENTRIES);
     }
 
     /// Regression test: an OCI index advertising `linux/arm64` (whose blobs are
