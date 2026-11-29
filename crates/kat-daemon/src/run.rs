@@ -168,6 +168,14 @@ pub enum Control {
     /// The Mac is going to sleep or woke up. The sender, if any, is told
     /// once the VM is ready for it (paused before sleep, when configured).
     Power(PowerNotice),
+    /// Ask the guest to give back memory before a pause ([`Msg::Reclaim`]);
+    /// the sender gets how much `MemFree` grew once the guest is done.
+    Reclaim(Sender<Result<u64, String>>),
+    /// Freeze the vCPUs until [`Control::Resume`] (`kat pause`). Unlike a
+    /// pause for sleep, a wake does not resume it.
+    Pause(Sender<Result<(), String>>),
+    /// Thaw a [`Control::Pause`] and resync the guest clock (`kat resume`).
+    Resume(Sender<Result<(), String>>),
 }
 
 enum Input {
@@ -989,6 +997,9 @@ fn serve_session_with(
 ) -> End {
     let mut mounted = false;
     let mut paused = false;
+    // Paused by `kat pause`: a wake must not resume it, only `kat resume`.
+    let mut manual_paused = false;
+    let mut pending_reclaim: Option<Sender<Result<u64, String>>> = None;
     let mount_cancel = Arc::new(AtomicBool::new(false));
     let mut mount_task: Option<thread::JoinHandle<()>> = None;
     let mut poller = SessionPoller::new();
@@ -1164,6 +1175,71 @@ fn serve_session_with(
             )) => watcher.handle(m),
             Ok(Input::Guest(_, Some(Msg::Stats(st)))) => on_event(Event::Stats(st)),
             Ok(Input::Guest(_, Some(Msg::Pong { .. }))) => watchdog.pong(),
+            Ok(Input::Guest(_, Some(Msg::ReclaimDone { bytes, error }))) => {
+                if error.is_empty() {
+                    println!("katamaran: guest reclaimed {} MiB", bytes >> 20);
+                }
+                if let Some(tx) = pending_reclaim.take() {
+                    let _ = tx.send(if error.is_empty() {
+                        Ok(bytes)
+                    } else {
+                        Err(error)
+                    });
+                }
+            }
+            Ok(Input::Control(Control::Reclaim(tx))) => {
+                if paused {
+                    let _ = tx.send(Err("the VM is paused".into()));
+                } else if pending_reclaim.is_some() {
+                    let _ = tx.send(Err("reclaim already in progress".into()));
+                } else {
+                    match control.try_send(&Msg::Reclaim) {
+                        Ok(()) => pending_reclaim = Some(tx),
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("send reclaim: {e}")));
+                        }
+                    }
+                }
+            }
+            Ok(Input::Control(Control::Pause(tx))) => {
+                if !paused {
+                    match pause_fn(vm_pid as i32, true) {
+                        Ok(_) => {
+                            paused = true;
+                            control.set_paused(true);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("pause: {e}")));
+                            continue;
+                        }
+                    }
+                }
+                manual_paused = true;
+                watchdog.set_paused(true);
+                clock.set_paused(true);
+                println!("katamaran: VM paused");
+                let _ = tx.send(Ok(()));
+            }
+            Ok(Input::Control(Control::Resume(tx))) => {
+                if !manual_paused {
+                    let _ = tx.send(Ok(()));
+                    continue;
+                }
+                if paused {
+                    if let Err(e) = pause_fn(vm_pid as i32, false) {
+                        let _ = tx.send(Err(format!("resume: {e}")));
+                        continue;
+                    }
+                    paused = false;
+                    control.set_paused(false);
+                }
+                manual_paused = false;
+                watchdog.set_paused(false);
+                clock.set_paused(false);
+                clock.resync("resume");
+                println!("katamaran: VM resumed");
+                let _ = tx.send(Ok(()));
+            }
             Ok(Input::Guest(_, Some(Msg::TrimDone { bytes, error }))) => {
                 if error.is_empty() {
                     println!("katamaran: trimmed {} MiB of the data disk", bytes >> 20);
@@ -1172,7 +1248,8 @@ fn serve_session_with(
                 }
             }
             Ok(Input::Control(Control::Stats)) => {
-                if let Err(e) = control.try_send(&Msg::StatsRequest)
+                if !paused
+                    && let Err(e) = control.try_send(&Msg::StatsRequest)
                     && e.kind() != std::io::ErrorKind::WouldBlock
                 {
                     eprintln!("katamaran: stats request: {e}");
@@ -1196,6 +1273,12 @@ fn serve_session_with(
                 } else {
                     println!("katamaran: the Mac woke up");
                 }
+                // Paused by `kat pause`: already frozen for the sleep, and a
+                // wake must leave it frozen until `kat resume`.
+                if manual_paused {
+                    notice.acknowledge();
+                    continue;
+                }
                 // Before the ack: the Mac sleeps once it has it.
                 if pause_on_sleep {
                     match pause_fn(vm_pid as i32, sleeping) {
@@ -1207,6 +1290,7 @@ fn serve_session_with(
                     }
                 }
                 watchdog.set_paused(sleeping);
+                clock.set_paused(sleeping);
                 if !sleeping {
                     clock.resync("wake");
                 }
@@ -2739,6 +2823,235 @@ mod tests {
         assert_eq!(
             pause_calls,
             vec![(vm_pid as i32, true), (vm_pid as i32, false)]
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn manual_pause_survives_sleep_and_wake_until_resume() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+        let _spawn_guard = SPAWN_PORT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let control = lifecycle::Control::new(&host).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let vm_pid = child.id();
+
+        let watcher = crate::fswatch::Watcher::start(vec![], control.clone());
+        let clock = ClockSync::start(control.clone()).unwrap();
+        let watchdog = Watchdog::start(control.clone()).unwrap();
+        let budget = crate::autofwd::RelayBudget::with_limits(8, 4);
+        let mut auto_forwards =
+            AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
+                crate::autofwd::Upstream::AutoForward(PathBuf::from("/nonexistent")),
+                &[Ipv4Addr::LOCALHOST],
+                crate::autofwd::ConnLimit::Shared(4),
+                None,
+                budget,
+            ));
+
+        let (tx, rx) = mpsc::channel();
+        let tx_driver = tx.clone();
+        let driver = thread::spawn(move || {
+            // After `ready_at`, so nothing here counts as a pre-boot notice.
+            thread::sleep(Duration::from_millis(20));
+            let send = |c: Control| tx_driver.send(Input::Control(c)).unwrap();
+            let wait = |r: mpsc::Receiver<Result<(), String>>| {
+                r.recv_timeout(Duration::from_secs(2)).unwrap()
+            };
+            // Reclaim: the guest's answer is delivered like any guest message.
+            let (rtx, rrx) = mpsc::channel();
+            send(Control::Reclaim(rtx));
+            thread::sleep(Duration::from_millis(20));
+            tx_driver
+                .send(Input::Guest(
+                    1,
+                    Some(Msg::ReclaimDone {
+                        bytes: 256 << 20,
+                        error: String::new(),
+                    }),
+                ))
+                .unwrap();
+            let reclaimed = rrx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (p, pr) = mpsc::channel();
+            send(Control::Pause(p));
+            let paused = wait(pr);
+            // A wake and another sleep must leave the manual pause alone.
+            for event in [PowerEvent::Woke, PowerEvent::WillSleep, PowerEvent::Woke] {
+                let (a, ar) = mpsc::channel();
+                send(Control::Power(PowerNotice::new(event, Some(a))));
+                ar.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let (r1, r1r) = mpsc::channel();
+            send(Control::Resume(r1));
+            let resumed = wait(r1r);
+            let (r2, r2r) = mpsc::channel();
+            send(Control::Resume(r2));
+            let resumed_again = wait(r2r);
+            send(Control::Shutdown);
+            (reclaimed, paused, resumed, resumed_again)
+        });
+
+        let mut pause_calls = Vec::new();
+        let end = serve_session_with(
+            1,
+            vm_pid,
+            Instant::now(),
+            true,
+            &mut child,
+            control,
+            watcher,
+            clock,
+            watchdog,
+            &rx,
+            &tx,
+            None,
+            &mut auto_forwards,
+            None,
+            Path::new("/nonexistent/docker.sock"),
+            Path::new("/nonexistent/console.log"),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            |pid, paused| {
+                pause_calls.push((pid, paused));
+                Ok(Duration::ZERO)
+            },
+            &mut |_| {},
+        );
+
+        assert!(matches!(end, End::Stopped));
+        let (reclaimed, paused, resumed, resumed_again) = driver.join().unwrap();
+        assert_eq!(reclaimed, Ok(256 << 20));
+        assert_eq!(paused, Ok(()));
+        assert_eq!(resumed, Ok(()));
+        assert_eq!(resumed_again, Ok(()));
+        // One freeze, one thaw: the wakes did not resume, the sleep did not
+        // pause again, the second resume was a no-op, and shutdown found the
+        // VM already running.
+        assert_eq!(
+            pause_calls,
+            vec![(vm_pid as i32, true), (vm_pid as i32, false)]
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn manual_pause_skips_stats_requests_and_preserves_clock_resync() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+        let _spawn_guard = SPAWN_PORT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        let control = lifecycle::Control::new(&host).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let vm_pid = child.id();
+
+        let watcher = crate::fswatch::Watcher::start(vec![], control.clone());
+        let clock = ClockSync::start_with_periods(
+            control.clone(),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        let watchdog = Watchdog::start(control.clone()).unwrap();
+        let budget = crate::autofwd::RelayBudget::with_limits(8, 4);
+        let mut auto_forwards =
+            AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
+                crate::autofwd::Upstream::AutoForward(PathBuf::from("/nonexistent")),
+                &[Ipv4Addr::LOCALHOST],
+                crate::autofwd::ConnLimit::Shared(4),
+                None,
+                budget,
+            ));
+
+        let reader = thread::spawn(move || {
+            let mut stats_count = 0usize;
+            let mut set_time_count = 0usize;
+            while let Ok(Some(msg)) = kat_proto::read_msg(&mut peer) {
+                match msg {
+                    Msg::StatsRequest => stats_count += 1,
+                    Msg::SetTime { .. } => set_time_count += 1,
+                    Msg::Shutdown => break,
+                    _ => {}
+                }
+            }
+            (stats_count, set_time_count)
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let tx_driver = tx.clone();
+        let driver = thread::spawn(move || {
+            let (p, pr) = mpsc::channel();
+            tx_driver.send(Input::Control(Control::Pause(p))).unwrap();
+            pr.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+            // Flood more than `CONTROL_QUEUE_FRAMES` (256) stats ticks while paused;
+            // none may enqueue into the paused control channel.
+            for _ in 0..320 {
+                tx_driver.send(Input::Control(Control::Stats)).unwrap();
+            }
+            thread::sleep(Duration::from_millis(60));
+            let (r, rr) = mpsc::channel();
+            tx_driver.send(Input::Control(Control::Resume(r))).unwrap();
+            rr.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+            // Give ClockSync a moment to deliver `resync("resume")`.
+            thread::sleep(Duration::from_millis(40));
+            tx_driver.send(Input::Control(Control::Shutdown)).unwrap();
+        });
+
+        let end = serve_session_with(
+            1,
+            vm_pid,
+            Instant::now(),
+            false,
+            &mut child,
+            control,
+            watcher,
+            clock,
+            watchdog,
+            &rx,
+            &tx,
+            None,
+            &mut auto_forwards,
+            None,
+            Path::new("/nonexistent/docker.sock"),
+            Path::new("/nonexistent/console.log"),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            |_, _| Ok(Duration::ZERO),
+            &mut |_| {},
+        );
+
+        assert!(matches!(end, End::Stopped));
+        driver.join().unwrap();
+        let (stats_count, set_time_count) = reader.join().unwrap();
+        assert_eq!(
+            stats_count, 0,
+            "Control::Stats must not enqueue Msg::StatsRequest while paused"
+        );
+        assert!(
+            set_time_count >= 1,
+            "ClockSync must stay alive during pause and deliver SetTime on resume"
         );
         let _ = child.kill();
         let _ = child.wait();

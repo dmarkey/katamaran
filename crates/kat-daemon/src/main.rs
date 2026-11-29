@@ -49,6 +49,10 @@ enum Command {
     Stop,
     /// Stop, then start the VM, applying changed settings.
     Restart(cli::StartArgs),
+    /// Give back the guest's spare memory, then freeze the VM until `resume`.
+    Pause,
+    /// Run a paused VM again and resync its clock.
+    Resume,
     /// Show the VM's state, resources, Docker, files and ports.
     Status(cli::StatusArgs),
     /// Print the daemon's or the guest's log.
@@ -117,6 +121,8 @@ fn main() -> std::process::ExitCode {
         Command::Start(args) => cli::start(args),
         Command::Stop => cli::stop(),
         Command::Restart(args) => cli::restart(args),
+        Command::Pause => cli::pause(),
+        Command::Resume => cli::resume(),
         Command::Status(args) => cli::status(args),
         Command::Logs(args) => cli::logs(args),
         Command::Config(cmd) => cli::config(cmd),

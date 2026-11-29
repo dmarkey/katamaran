@@ -151,6 +151,8 @@ pub enum Call {
     ConfigGet,
     ConfigSet(BTreeMap<String, String>),
     Stats,
+    Pause,
+    Resume,
     Version,
     Shutdown,
     MachineList,
@@ -190,6 +192,8 @@ impl Call {
             Call::ConfigGet => "config.get",
             Call::ConfigSet(_) => "config.set",
             Call::Stats => "stats",
+            Call::Pause => "pause",
+            Call::Resume => "resume",
             Call::Version => "version",
             Call::Shutdown => "daemon.shutdown",
             Call::MachineList => "machine.list",
@@ -314,6 +318,8 @@ impl Call {
                 Call::ConfigSet(out)
             }
             "stats" => Call::Stats,
+            "pause" => Call::Pause,
+            "resume" => Call::Resume,
             "version" => Call::Version,
             "daemon.shutdown" => Call::Shutdown,
             "machine.list" => Call::MachineList,
@@ -524,6 +530,17 @@ impl Status {
     }
 }
 
+/// What `pause` did before freezing the VM.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseResult {
+    /// How much guest memory the reclaim freed, when it finished in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimed_bytes: Option<u64>,
+    /// Why the reclaim was skipped; the pause happened anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonInfo {
     pub pid: u32,
@@ -559,6 +576,9 @@ pub struct VmInfo {
     /// and a VM restart is still needed to retry growing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_resize_failed: bool,
+    /// True while `kat pause` holds the vCPUs frozen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     /// Start request until the guest's hello.
@@ -721,6 +741,8 @@ mod tests {
             Call::ConfigGet,
             Call::ConfigSet(values),
             Call::Stats,
+            Call::Pause,
+            Call::Resume,
             Call::Version,
             Call::Shutdown,
             Call::MachineList,
@@ -1017,6 +1039,7 @@ mod tests {
                 disk_bytes: Some(64u64 << 30),
                 requested_disk_gib: Some(64),
                 disk_resize_failed: false,
+                paused: false,
                 pid: Some(9),
                 boot_ms: Some(120.0),
                 docker_ready_ms: Some(900.0),
@@ -1169,6 +1192,7 @@ mod tests {
                     disk_bytes: Some(u64::from(display_gib) << 30),
                     requested_disk_gib: cfg.disk_gib,
                     disk_resize_failed: false,
+                    paused: false,
                     pid: Some(9),
                     boot_ms: Some(120.0),
                     docker_ready_ms: Some(900.0),
@@ -1364,5 +1388,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(machine.name, "dev");
+
+        let pause_res: PauseResult = serde_json::from_value(json!({
+            "reclaimed_bytes": 1048576,
+            "reclaim_error": null,
+            "future_pause_field": "ignored"
+        }))
+        .unwrap();
+        assert_eq!(pause_res.reclaimed_bytes, Some(1048576));
     }
 }

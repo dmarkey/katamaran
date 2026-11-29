@@ -186,6 +186,47 @@ pub fn stop() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The VM process's physical footprint right now. Measured here rather than
+/// read from the status sample, which the daemon refreshes only periodically.
+fn footprint_mib(c: &mut Client) -> Option<u64> {
+    let pid = c.status().ok()?.vm?.pid?;
+    crate::daemon::proc_usage(pid).map(|(_, bytes)| bytes >> 20)
+}
+
+pub fn pause() -> anyhow::Result<()> {
+    let t = Instant::now();
+    let Ok(mut c) = Client::connect(&client::socket_path()?) else {
+        println!("katamaran is not running");
+        return Ok(());
+    };
+    let before = footprint_mib(&mut c);
+    let r: crate::api::PauseResult = serde_json::from_value(c.call(&Call::Pause)?)?;
+    let mut line = format!("katamaran: paused in {:.2} s", t.elapsed().as_secs_f64());
+    match (r.reclaimed_bytes, &r.reclaim_error) {
+        (Some(b), _) => line.push_str(&format!(" · guest gave back {} MiB", b >> 20)),
+        (None, Some(e)) => line.push_str(&format!(" · memory not reclaimed ({e})")),
+        (None, None) => line.push_str(" · already paused"),
+    }
+    if let Some(before) = before
+        && let Some(after) = footprint_mib(&mut c)
+    {
+        line.push_str(&format!(" · footprint {before} → {after} MiB"));
+    }
+    println!("{line}");
+    Ok(())
+}
+
+pub fn resume() -> anyhow::Result<()> {
+    let t = Instant::now();
+    let Ok(mut c) = Client::connect(&client::socket_path()?) else {
+        println!("katamaran is not running");
+        return Ok(());
+    };
+    c.call(&Call::Resume)?;
+    println!("katamaran: resumed in {:.2} s", t.elapsed().as_secs_f64());
+    Ok(())
+}
+
 pub fn restart(args: StartArgs) -> anyhow::Result<()> {
     let sock = client::socket_path()?;
     let mut recycled_stale = false;
@@ -280,7 +321,9 @@ fn summary_for(s: &Status, cli_version: &str) -> String {
                 ""
             }
         );
-        if let Some(u) = &s.usage {
+        if vm.paused {
+            v.push_str(" · paused (`katamaran resume` runs it again)");
+        } else if let Some(u) = &s.usage {
             v.push_str(&format!(
                 " · guest {:.0}% CPU, {}/{} MiB",
                 u.guest_cpu_percent, u.guest_mem_used_mib, u.guest_mem_total_mib
@@ -670,6 +713,7 @@ mod tests {
                 disk_bytes: None,
                 requested_disk_gib: None,
                 disk_resize_failed: false,
+                paused: false,
                 pid: Some(2),
                 boot_ms: Some(100.0),
                 docker_ready_ms: Some(1500.0),

@@ -15,7 +15,7 @@ pub fn read() -> GuestStats {
     st
 }
 
-fn meminfo_kib(meminfo: &str, key: &str) -> Option<u64> {
+pub(super) fn meminfo_kib(meminfo: &str, key: &str) -> Option<u64> {
     meminfo
         .lines()
         .find_map(|l| l.strip_prefix(key))

@@ -366,8 +366,25 @@ fn run(queue: &Arc<FsQueue>, mut st: State, out: Control) {
             let events = st.process_batch(batch, &due, rescan_all, now);
             debug(format_args!("guest events {events:?}"));
             for chunk in chunk_fs_events(events) {
-                if out.send(&Msg::FsEvents(chunk)).is_err() {
-                    return;
+                let res = if out.is_paused() {
+                    out.try_send(&Msg::FsEvents(chunk))
+                } else {
+                    out.send(&Msg::FsEvents(chunk))
+                };
+                match res {
+                    Ok(()) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        debug(format_args!(
+                            "control queue full while sending fsevents ({e}); keeping watcher alive"
+                        ));
+                        break;
+                    }
+                    Err(_) => return,
                 }
             }
         }

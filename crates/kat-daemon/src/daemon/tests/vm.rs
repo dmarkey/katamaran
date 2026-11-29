@@ -851,3 +851,124 @@ fn boot_time_will_sleep_does_not_freeze_freshly_started_vm() {
     done_rx.recv().unwrap();
     fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn pause_and_resume_are_serialized_while_stop_unblocks_in_flight_reclaim() {
+    let home = temp("pause-serialize");
+    let img = home.join("guest-img");
+    fs::create_dir_all(&img).unwrap();
+    let d = Daemon::new(home.clone());
+    let (tx_chan, rx_chan) = mpsc::channel();
+
+    d.start_with(
+        |cfg| Ok(test_run_args(cfg, &img)),
+        move |daemon, generation, _args, rx, disk_lock| {
+            tx_chan.send((daemon, generation, rx, disk_lock)).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let (daemon, generation, rx, disk_lock) = rx_chan.recv().unwrap();
+    drop(disk_lock);
+    daemon.on_event(generation, Event::ServiceReady("docker".into()));
+
+    // 1. Caller A starts `pause`, which blocks on `Control::Reclaim` before
+    //    sending `Control::Pause`. Concurrent Caller B calling `pause` and
+    //    Caller C calling `resume` must serialize behind `pause_op` rather than
+    //    preempting A's reclaim with an out-of-order `Control::Pause` or no-op
+    //    `Control::Resume`.
+    let d_a = d.clone();
+    let a = thread::spawn(move || d_a.pause());
+    let reclaim_tx = match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Control::Reclaim(tx) => tx,
+        other => panic!("expected Control::Reclaim from A, got {other:?}"),
+    };
+
+    let d_b = d.clone();
+    let b = thread::spawn(move || d_b.pause());
+    let d_c = d.clone();
+    let c = thread::spawn(move || d_c.resume());
+
+    // Neither B nor C can reach `rx` while A holds `pause_op`.
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "concurrent pause/resume bypassed pause_op serialization"
+    );
+
+    // Finish A's reclaim and pause.
+    reclaim_tx.send(Ok(128 << 20)).unwrap();
+    match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Control::Pause(tx) => tx.send(Ok(())).unwrap(),
+        other => panic!("expected Control::Pause from A, got {other:?}"),
+    }
+    let a_res = a.join().unwrap().unwrap();
+    assert_eq!(a_res.reclaimed_bytes, Some(128 << 20));
+
+    // Once A completes with `r.paused = true`, B sees `r.paused == true` (no-op)
+    // and C sends `Control::Resume`. Note B and C may acquire `pause_op` in
+    // either order; if C runs first, B sees `r.paused == false` and also pauses,
+    // so respond to any `Reclaim`/`Pause`/`Resume` arriving on `rx`.
+    let responder = thread::spawn(move || {
+        while let Ok(ctrl) = rx.recv_timeout(Duration::from_millis(200)) {
+            match ctrl {
+                Control::Reclaim(tx) => {
+                    let _ = tx.send(Ok(0));
+                }
+                Control::Pause(tx) => {
+                    let _ = tx.send(Ok(()));
+                }
+                Control::Resume(tx) => {
+                    let _ = tx.send(Ok(()));
+                }
+                Control::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+    assert!(b.join().unwrap().is_ok());
+    assert!(c.join().unwrap().is_ok());
+    responder.join().unwrap();
+
+    // 2. Verify `Daemon::stop` does NOT acquire `pause_op`: start a fresh run,
+    //    block `pause_with_timeouts` in `Reclaim`, and call `stop(false)` — it
+    //    must immediately enqueue `Control::Shutdown` without deadlocking.
+    daemon.on_exit(generation, Ok(()));
+    let (tx_chan2, rx_chan2) = mpsc::channel();
+    d.start_with(
+        |cfg| Ok(test_run_args(cfg, &img)),
+        move |daemon, generation, _args, rx, disk_lock| {
+            tx_chan2.send((daemon, generation, rx, disk_lock)).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let (daemon2, gen2, rx2, disk_lock2) = rx_chan2.recv().unwrap();
+    drop(disk_lock2);
+    daemon2.on_event(gen2, Event::ServiceReady("docker".into()));
+
+    let d_in_flight = d.clone();
+    let in_flight = thread::spawn(move || {
+        d_in_flight.pause_with_timeouts(Duration::from_secs(5), Duration::from_secs(1))
+    });
+    let _held_reclaim = match rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Control::Reclaim(tx) => tx,
+        other => panic!("expected Control::Reclaim, got {other:?}"),
+    };
+
+    let stop_t = Instant::now();
+    d.stop(false).unwrap();
+    assert!(
+        stop_t.elapsed() < Duration::from_secs(1),
+        "stop blocked on pause_op: {:?}",
+        stop_t.elapsed()
+    );
+    assert!(matches!(
+        rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Control::Shutdown
+    ));
+    drop(_held_reclaim);
+    drop(rx2);
+    let _ = in_flight.join().unwrap();
+    daemon2.on_exit(gen2, Ok(()));
+    fs::remove_dir_all(&home).unwrap();
+}

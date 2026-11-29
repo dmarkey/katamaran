@@ -216,6 +216,15 @@ impl Control {
         shared.cvar.notify_all();
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.handle
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused
+    }
+
     pub fn send_shutdown(&self, timeout: Duration) -> io::Result<()> {
         let frame = encode_msg(&Msg::Shutdown)?;
         let deadline = Instant::now() + timeout;
@@ -408,34 +417,60 @@ fn uptime_ns() -> u64 {
 /// for example on wake), when drift is detected, and periodically.
 pub struct ClockSync {
     nudge: Sender<&'static str>,
+    paused: Arc<AtomicBool>,
 }
 
 impl ClockSync {
     pub fn start(control: Control) -> io::Result<ClockSync> {
+        Self::start_with_periods(control, CLOCK_CHECK, CLOCK_PERIOD)
+    }
+
+    pub(crate) fn start_with_periods(
+        control: Control,
+        check_interval: Duration,
+        periodic_resync: Duration,
+    ) -> io::Result<ClockSync> {
         let (nudge, rx) = mpsc::channel::<&'static str>();
+        let paused = Arc::new(AtomicBool::new(false));
+        let thread_paused = Arc::clone(&paused);
         thread::Builder::new().name("clock".into()).spawn(move || {
             let mut detector = DriftDetector::new(CLOCK_DRIFT);
             detector.check(unix_now_ns(), uptime_ns());
             let mut synced = Instant::now();
+            let mut pending_why: Option<String> = None;
             loop {
-                let why = match rx.recv_timeout(CLOCK_CHECK) {
-                    Ok(why) => Some(why.to_string()),
+                let why = match rx.recv_timeout(check_interval) {
+                    Ok(why) => {
+                        pending_why = Some(why.to_string());
+                        pending_why.clone()
+                    }
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {
-                        match detector.check(unix_now_ns(), uptime_ns()) {
-                            Some(d) => Some(format!("drift of {:.1} s", d as f64 / 1e9)),
-                            None if synced.elapsed() >= CLOCK_PERIOD => None,
-                            None => continue,
+                        if thread_paused.load(Ordering::Acquire) || control.is_paused() {
+                            continue;
+                        }
+                        if let Some(why) = pending_why.clone() {
+                            Some(why)
+                        } else {
+                            match detector.check(unix_now_ns(), uptime_ns()) {
+                                Some(d) => Some(format!("drift of {:.1} s", d as f64 / 1e9)),
+                                None if synced.elapsed() >= periodic_resync => None,
+                                None => continue,
+                            }
                         }
                     }
                 };
-                if control
-                    .send(&Msg::SetTime {
-                        unix_ns: unix_now_ns(),
-                    })
-                    .is_err()
-                {
-                    return;
+                if thread_paused.load(Ordering::Acquire) || control.is_paused() {
+                    continue;
+                }
+                match control.send(&Msg::SetTime {
+                    unix_ns: unix_now_ns(),
+                }) {
+                    Ok(()) => {
+                        pending_why = None;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                    Err(_) => return,
                 }
                 detector.check(unix_now_ns(), uptime_ns());
                 synced = Instant::now();
@@ -444,7 +479,11 @@ impl ClockSync {
                 }
             }
         })?;
-        Ok(ClockSync { nudge })
+        Ok(ClockSync { nudge, paused })
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
     }
 
     pub fn resync(&self, why: &'static str) {
@@ -509,8 +548,16 @@ pub struct Watchdog {
 
 impl Watchdog {
     pub fn start(control: Control) -> io::Result<Watchdog> {
+        Self::start_with_periods(control, PING_EVERY, HANG_AFTER)
+    }
+
+    pub(crate) fn start_with_periods(
+        control: Control,
+        ping_every: Duration,
+        hang_after: Duration,
+    ) -> io::Result<Watchdog> {
         let w = Watchdog {
-            detector: Arc::new(Mutex::new(HangDetector::new(HANG_AFTER, Instant::now()))),
+            detector: Arc::new(Mutex::new(HangDetector::new(hang_after, Instant::now()))),
             paused: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
         };
@@ -520,11 +567,11 @@ impl Watchdog {
             .spawn(move || {
                 let mut seq = 0;
                 while !stop.load(Ordering::SeqCst) {
-                    thread::sleep(PING_EVERY);
+                    thread::sleep(ping_every);
                     if stop.load(Ordering::SeqCst) {
                         return;
                     }
-                    if paused.load(Ordering::SeqCst) {
+                    if paused.load(Ordering::SeqCst) || control.is_paused() {
                         detector
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -532,8 +579,18 @@ impl Watchdog {
                         continue;
                     }
                     seq += 1;
-                    if control.send(&Msg::Ping { seq }).is_err() {
-                        return;
+                    match control.send(&Msg::Ping { seq }) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            if paused.load(Ordering::SeqCst) || control.is_paused() {
+                                detector
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .reset(Instant::now());
+                                continue;
+                            }
+                        }
+                        Err(_) => return,
                     }
                     if let Some(silent) = detector
                         .lock()
@@ -921,5 +978,111 @@ pub(crate) mod tests {
         assert_eq!(big_count, 8);
         let expected: Vec<u64> = (0..10).chain(std::iter::once(777)).collect();
         assert_eq!(pings, expected);
+    }
+
+    pub(crate) fn fill_valid_control_queue(c: &Control) {
+        let big = Msg::FsEvents(vec![kat_proto::FsEvent {
+            id: 1,
+            ino: 1,
+            op: kat_proto::FsOp::Modify,
+            cookie: 0,
+            dir: false,
+            name: "x".repeat(32 * 1024),
+        }]);
+        while c.try_send(&big).is_ok() {}
+        // Let `writer_loop` fill the kernel send buffer and block in `sock.write`.
+        thread::sleep(Duration::from_millis(300));
+        while c.try_send(&Msg::Ping { seq: 0 }).is_ok() {}
+        assert_eq!(
+            c.try_send(&Msg::Ping { seq: 0 }).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn clock_sync_survives_pause_and_queue_timeout_and_resyncs_on_resume() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let c = Control::new(&a).unwrap();
+        fill_valid_control_queue(&c);
+        c.set_paused(true);
+
+        let clock = ClockSync::start_with_periods(
+            c.clone(),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        clock.set_paused(true);
+        // Periodic ticks while paused must not kill ClockSync or enqueue SetTime.
+        thread::sleep(Duration::from_millis(70));
+
+        // Now unpause while the peer is still unread so a `resync` hits
+        // `CONTROL_SEND_TIMEOUT` (TimedOut): ClockSync must stay alive and retry.
+        c.set_paused(false);
+        clock.set_paused(false);
+        clock.resync("resume");
+        thread::sleep(CONTROL_SEND_TIMEOUT + Duration::from_millis(150));
+
+        // Drain the socket on the peer side and verify `SetTime` still arrives.
+        let (tx_time, rx_time) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            while let Ok(Some(msg)) = kat_proto::read_msg(&mut b) {
+                if let Msg::SetTime { .. } = msg {
+                    let _ = tx_time.send(());
+                    break;
+                }
+            }
+        });
+
+        assert!(
+            rx_time.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "ClockSync exited instead of surviving pause/TimedOut and delivering SetTime"
+        );
+        drop(clock);
+        drop((a, c));
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn watchdog_survives_pause_and_queue_timeout_and_resumes_pings() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let c = Control::new(&a).unwrap();
+        fill_valid_control_queue(&c);
+        c.set_paused(true);
+
+        let w = Watchdog::start_with_periods(
+            c.clone(),
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        w.set_paused(true);
+        thread::sleep(Duration::from_millis(50));
+
+        // Unpause while peer is unread so Watchdog hits `TimedOut` once, then
+        // drain `b` and verify Watchdog keeps sending subsequent `Msg::Ping`.
+        c.set_paused(false);
+        w.set_paused(false);
+        thread::sleep(CONTROL_SEND_TIMEOUT + Duration::from_millis(150));
+
+        let (tx_ping, rx_ping) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            while let Ok(Some(msg)) = kat_proto::read_msg(&mut b) {
+                if let Msg::Ping { seq } = msg
+                    && seq > 0
+                {
+                    let _ = tx_ping.send(seq);
+                    break;
+                }
+            }
+        });
+
+        assert!(
+            rx_ping.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "Watchdog exited instead of surviving pause/TimedOut and resuming pings"
+        );
+        w.stop();
+        drop((a, c));
+        reader.join().unwrap();
     }
 }
