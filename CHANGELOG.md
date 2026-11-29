@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.12.0 - 2026-11-29
+
+This release adds the `kat pause` and `kat resume` commands. It also closes many security holes between the guest, the host, and the app.
+
+### New features
+
+- Add `kat pause` and `kat resume`. `kat pause` returns spare guest memory to macOS and freezes the VM. `kat resume` thaws the VM and syncs the guest clock. `kat status` shows a paused VM.
+- Kubernetes state now lives on a separate `k3s` btrfs subvolume. This makes `k8s reset` atomic. The daemon now edits the kubeconfig itself and does not run `kubectl`.
+
+### Fixes
+
+- Fix shutdown deadlocks that left a hung or paused VM running. Sleep and wake notices from the system are now handled more safely.
+- Close paths where a guest could read or write host files through virtio-fs. The same change makes the VM monitor safer against guest memory exhaustion, crashes, deadlocks, and a memory-map race.
+- Close host escape bugs in NFS mounts, machine setup, and the app. The app now opens files in Finder and accepts only `http` and `https` links.
+- Machine creation now rejects the `root` user. The `Exec` command still runs as root.
+- Lock down vsock, daemon sockets, state directories, downloads, and the SSH proxy. Automatic forwards of unpublished container ports below 1024 are now blocked.
+- Make the NFS file share safer and more stable. It now confines container paths, limits cache size, and handles bad NFS requests.
+- Make the guest init process more stable. It now handles process kills, containerd traffic, network filter restore, and shutdown more safely.
+- Make the built-in terminal safer. It now handles bad input, panics, and large sizes without a crash.
+- Make the app more stable and responsive. It now handles exec sessions, HTTP replies, and build logs better, and it truncates very large logs.
+- Fix gvproxy bugs in socket errors, DNS lookups, VM disconnects, and the closing of forwarded connections.
+- Harden the guest kernel patches and turn on kernel address randomization. The Rosetta memory order mode now fails safely when it cannot be set.
+- Fix daemon bugs in locking, file change events, the SSH proxy, and the proxy sockets.
+
+### Other changes
+
+- Move automatic port forwards and the Kubernetes proxies to a shared `tokio` runtime. Each forward now uses fewer file descriptors.
+- Use 2 MiB blocks for memory reclaim. Startup is much faster, and the VM returns more memory to macOS.
+- Raise the protocol version to 5. The host and the guest must come from the same release.
+- Harden the release signing and notarization process.
+
 ## v0.11.1 - 2026-11-28
 
 This release fixes pause and resume of the VM. The `pause_on_sleep` option now works as expected.
