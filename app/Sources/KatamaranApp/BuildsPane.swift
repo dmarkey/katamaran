@@ -479,6 +479,8 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
     private let follow = NSButton(checkboxWithTitle: "Follow", target: nil, action: nil)
     private var shownLines = 0
     private var shownLog: BuildLog?
+    private var shownTruncatedNotice = false
+    private var shownTrimGeneration = 0
     private var signature = ""
     private var liveCard: RunningCard?
     private var dockerfile: URL?
@@ -492,6 +494,9 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
             self.id = id
             self.signature = ""
             self.shownLog = nil
+            self.shownLines = 0
+            self.shownTruncatedNotice = false
+            self.shownTrimGeneration = 0
             self.filter.stringValue = ""
             self.logText.filter = ""
             self.reload()
@@ -620,6 +625,7 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
         // Rebuilding the groups would reset the scroll position for nothing.
         let steps = log?.parser.steps ?? []
         let sig = [status.rawValue, info == nil ? "-" : "i", log?.finished == true ? "f" : "",
+                   log?.truncated == true ? "t" : "",
                    steps.map { "\($0.number)\($0.state)\($0.duration ?? -1)" }.joined(separator: ","),
                    "\(record.cachedSteps)/\(record.totalSteps)", dockerfile?.path ?? ""].joined(separator: "|")
         if sig != signature {
@@ -739,12 +745,24 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
         pane.onChange()
     }
 
+    var renderedLogText: String {
+        logText.flushNow()
+        return logText.renderedText
+    }
+
     private func reloadLogs() {
         guard let id, let log = pane.builds.log(id) else { return }
-        if log !== shownLog || log.lines.count < shownLines {
+        if log !== shownLog || log.lines.count < shownLines || log.trimGeneration != shownTrimGeneration
+            || (log.truncated && !shownTruncatedNotice && shownLines > 0) {
             logText.clear()
             shownLog = log
             shownLines = 0
+            shownTruncatedNotice = false
+            shownTrimGeneration = log.trimGeneration
+        }
+        if !shownTruncatedNotice && log.truncated {
+            shownTruncatedNotice = true
+            logText.append(["- Older build output was truncated (showing tail) -"], error: true)
         }
         guard log.lines.count > shownLines else { return }
         let new = Array(log.lines[shownLines...])
@@ -755,7 +773,10 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) { logText.filter = filter.stringValue }
 
-    @objc private func followChanged() { if follow.state == .on { logText.scrollToEnd() } }
+    @objc private func followChanged() {
+        logText.followsTail = follow.state == .on
+        if follow.state == .on { logText.scrollToEnd() }
+    }
 
     // MARK: Actions
 
@@ -1124,10 +1145,23 @@ final class StepRow: NSView {
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
 }
 
+private final class ShortRelativeFormatterCache: @unchecked Sendable {
+    static let shared = ShortRelativeFormatterCache()
+    private let lock = NSLock()
+    private let formatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .short
+        return f
+    }()
+
+    func string(for date: Date) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+}
+
 /// "5 min. ago", for list rows where the full form doesn't fit.
 func shortRelative(_ date: Date?) -> String {
     guard let date else { return "-" }
-    let f = RelativeDateTimeFormatter()
-    f.unitsStyle = .short
-    return f.localizedString(for: date, relativeTo: Date())
+    return ShortRelativeFormatterCache.shared.string(for: date)
 }

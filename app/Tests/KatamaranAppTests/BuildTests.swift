@@ -377,4 +377,238 @@ private func parse(_ log: String) -> BuildProgressParser {
         // Late EOF after grace timeout must not complete a second time.
         #expect(c3.markEOF() == nil)
     }
+
+    @Test @MainActor func buildxCLIPassesDoubleDashBeforeIDsAndCapsLogs() {
+        let cli = BuildxCLI(docker: "/usr/local/bin/docker", socket: "/s")
+        let inspectArgs = cli.process(["history", "inspect", "--format", "json", "--", "-malicious"]).arguments
+        #expect(inspectArgs == ["buildx", "history", "inspect", "--builder", "default", "--format", "json", "--", "-malicious"])
+
+        let rmArgs = cli.process(["history", "rm", "--", "--all", "id1"]).arguments
+        #expect(rmArgs == ["buildx", "history", "rm", "--builder", "default", "--", "--all", "id1"])
+
+        var parser = BuildProgressParser()
+        parser.feed(line: "#1 RUN big")
+        for i in 0..<(BuildProgressParser.maxStepLogs + 50) {
+            parser.feed(line: "#1 0.1 line-\(i)")
+        }
+        #expect(parser.steps[0].logs.count == BuildProgressParser.maxStepLogs)
+        #expect(parser.steps[0].logs.last == "line-\(BuildProgressParser.maxStepLogs + 49)")
+    }
+
+    @Test func processRunnerEscalatesToSIGKILLAndCapsOutputAndHandlesInheritedPipe() throws {
+        // 1. Process ignoring SIGTERM is terminated via SIGKILL within bounded time.
+        let pTerm = Process()
+        pTerm.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pTerm.arguments = ["-c", "trap '' TERM; while true; do sleep 1; done"]
+        pTerm.standardInput = FileHandle.nullDevice
+        let t0 = Date()
+        #expect(throws: SocketError.self) {
+            _ = try ProcessRunner.run(pTerm, timeout: 0.2)
+        }
+        #expect(Date().timeIntervalSince(t0) < 4.5)
+
+        // 2. Output cap bounds captured bytes without deadlocking the child pipe.
+        let pCap = Process()
+        pCap.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pCap.arguments = ["-c", "head -c 65536 /dev/zero | tr '\\0' 'a'"]
+        pCap.standardInput = FileHandle.nullDevice
+        let out = try ProcessRunner.run(pCap, timeout: 5, maxStdoutBytes: 1024)
+        #expect(out.status == 0)
+        #expect(out.stdout.count == 1024)
+
+        // 3. Descendant holding stdout open does not hang past eofGrace.
+        let pPipe = Process()
+        pPipe.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pPipe.arguments = ["-c", "(sleep 5) & printf 'ok\\n'"]
+        pPipe.standardInput = FileHandle.nullDevice
+        let t1 = Date()
+        let res = try ProcessRunner.run(pPipe, timeout: 5, eofGrace: 0.1)
+        #expect(res.status == 0)
+        #expect(Date().timeIntervalSince(t1) < 2.5)
+    }
+
+    @Test func processRunnerOverflowPoliciesAndTruncationFlags() throws {
+        // 1. .keepHead sets stdoutTruncated and retains leading bytes.
+        let pHead = Process()
+        pHead.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pHead.arguments = ["-c", "printf 'HEAD-'; head -c 4096 /dev/zero | tr '\\0' 'x'; printf -- '-TAIL'"]
+        pHead.standardInput = FileHandle.nullDevice
+        let headOut = try ProcessRunner.run(pHead, timeout: 5, maxStdoutBytes: 16, stdoutOverflow: .keepHead)
+        #expect(headOut.status == 0)
+        #expect(headOut.stdoutTruncated)
+        #expect(!headOut.stderrTruncated)
+        #expect(headOut.truncated)
+        #expect(headOut.stdout.count == 16)
+        #expect(String(decoding: headOut.stdout, as: UTF8.self) == "HEAD-xxxxxxxxxxx")
+
+        // 2. .keepTail across multiple chunks keeps trailing bytes and sets stdoutTruncated.
+        let pTail = Process()
+        pTail.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pTail.arguments = ["-c", "i=0; while [ $i -lt 200 ]; do printf 'chunk-%03d\\n' $i; i=$((i+1)); done"]
+        pTail.standardInput = FileHandle.nullDevice
+        let tailOut = try ProcessRunner.run(pTail, timeout: 5, maxStdoutBytes: 64, stdoutOverflow: .keepTail)
+        #expect(tailOut.status == 0)
+        #expect(tailOut.stdoutTruncated)
+        #expect(tailOut.truncated)
+        #expect(tailOut.stdout.count == 64)
+        #expect(String(decoding: tailOut.stdout, as: UTF8.self).hasSuffix("chunk-199\n"))
+
+        // 3. Exact fit does not mark truncated.
+        let pExact = Process()
+        pExact.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pExact.arguments = ["-c", "printf 'exact'"]
+        pExact.standardInput = FileHandle.nullDevice
+        let exactOut = try ProcessRunner.run(pExact, timeout: 5, maxStdoutBytes: 5, stdoutOverflow: .keepTail)
+        #expect(!exactOut.stdoutTruncated)
+        #expect(!exactOut.stderrTruncated)
+        #expect(!exactOut.truncated)
+        #expect(String(decoding: exactOut.stdout, as: UTF8.self) == "exact")
+
+        // 4. Zero byte cap safely discards output and marks truncated.
+        let pZero = Process()
+        pZero.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pZero.arguments = ["-c", "printf 'abc'"]
+        pZero.standardInput = FileHandle.nullDevice
+        let zeroOut = try ProcessRunner.run(pZero, timeout: 5, maxStdoutBytes: 0, stdoutOverflow: .keepTail)
+        #expect(zeroOut.stdoutTruncated)
+        #expect(zeroOut.stdout.isEmpty)
+    }
+
+    @Test func buildxCLIRunRejectsTruncatedOutputAndRunLogsPreservesTail() throws {
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kat-fake-docker-\(UUID().uuidString).sh")
+        let script = """
+        #!/bin/sh
+        case "$3" in
+          ls)
+            head -c 400 /dev/zero | tr '\\0' 'a'
+            ;;
+          fail)
+            head -c 400 /dev/zero | tr '\\0' 'x' >&2
+            printf '\\nERROR: tail failure\\n' >&2
+            exit 1
+            ;;
+          logs)
+            head -c 200 /dev/zero | tr '\\0' 'p'
+            printf '\\nline-1\\nline-2\\n'
+            ;;
+        esac
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+
+        let cli = BuildxCLI(docker: scriptURL.path, socket: "/s")
+
+        do {
+            _ = try cli.run(["history", "ls", "--format", "json"], timeout: 5, maxBytes: 128)
+            Issue.record("expected truncated non-progress output error")
+        } catch SocketError.protocolError(let msg) {
+            #expect(msg.contains("exceeded"))
+        }
+
+        do {
+            _ = try cli.run(["history", "fail"], timeout: 5, maxBytes: 128)
+            Issue.record("expected tail stderr error message")
+        } catch SocketError.protocolError(let msg) {
+            #expect(msg == "tail failure")
+        }
+
+        let logs = try cli.runLogs(["history", "logs", "--progress", "plain", "--", "id1"], timeout: 5, maxBytes: 32)
+        #expect(logs.truncated)
+        #expect(logs.text == "line-1\nline-2\n")
+    }
+
+    @Test @MainActor func buildDetailReloadLogsHandlesStreamingTruncationAtAndAcrossMaxLines() {
+        let notice = "- Older build output was truncated (showing tail) -"
+        let dockerStore = DockerStore(active: false)
+        let buildStore = BuildStore()
+        let pane = BuildsPane(store: dockerStore, builds: buildStore)
+        _ = pane.listVC.view
+        _ = pane.detailVC.view
+
+        // 1. Streaming past BuildLog.maxLines while already viewing Logs tab at shownLines == maxLines.
+        let running = BuildRecord(ref: "default/default/run-1", name: "streaming", status: "Running", createdAt: Date())
+        let log1 = BuildLog()
+        for i in 0..<BuildLog.maxLines {
+            log1.add(String(format: "line-%05d", i))
+        }
+        buildStore.setRecordForTesting(running, log: log1)
+        pane.select(name: "run-1")
+        pane.selectedTab = 1
+
+        let beforeLines = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log1.trimGeneration == 0)
+        #expect(!log1.truncated)
+        #expect(beforeLines.count == BuildLog.maxLines)
+        #expect(beforeLines.first == "line-00000")
+        #expect(beforeLines.last == "line-09999")
+        #expect(!beforeLines.contains(notice))
+
+        for i in BuildLog.maxLines..<(BuildLog.maxLines + 25) {
+            log1.add(String(format: "line-%05d", i))
+        }
+        pane.detailVC.reload()
+        let batch1Lines = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log1.truncated)
+        #expect(log1.trimGeneration == 25)
+        #expect(batch1Lines.count == BuildLog.maxLines + 1)
+        #expect(batch1Lines.first == notice)
+        #expect(batch1Lines.filter { $0 == notice }.count == 1)
+        #expect(batch1Lines.dropFirst().first == "line-00025")
+        #expect(batch1Lines.last == "line-10024")
+
+        for i in (BuildLog.maxLines + 25)..<(BuildLog.maxLines + 50) {
+            log1.add(String(format: "line-%05d", i))
+        }
+        pane.detailVC.reload()
+        let batch2Lines = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log1.trimGeneration == 50)
+        #expect(batch2Lines.count == BuildLog.maxLines + 1)
+        #expect(batch2Lines.first == notice)
+        #expect(batch2Lines.filter { $0 == notice }.count == 1)
+        #expect(batch2Lines.dropFirst().first == "line-00050")
+        #expect(batch2Lines.contains("line-10024"))
+        #expect(batch2Lines.last == "line-10049")
+
+        // 2. Mid-burst case: shownLines == 500, then a burst pushes lines past BuildLog.maxLines.
+        let running2 = BuildRecord(ref: "default/default/run-2", name: "burst", status: "Running", createdAt: Date())
+        let log2 = BuildLog()
+        for i in 0..<500 {
+            log2.add(String(format: "burst-%05d", i))
+        }
+        buildStore.setRecordForTesting(running2, log: log2)
+        pane.select(name: "run-2")
+        pane.detailVC.reload()
+
+        let midBefore = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(midBefore.count == 500)
+        #expect(midBefore.first == "burst-00000")
+        #expect(midBefore.last == "burst-00499")
+
+        for i in 500..<(BuildLog.maxLines + 100) {
+            log2.add(String(format: "burst-%05d", i))
+        }
+        pane.detailVC.reload()
+        let midAfter = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log2.truncated)
+        #expect(log2.trimGeneration == 100)
+        #expect(midAfter.count == BuildLog.maxLines + 1)
+        #expect(midAfter.first == notice)
+        #expect(midAfter.filter { $0 == notice }.count == 1)
+        #expect(midAfter.dropFirst().first == "burst-00100")
+        #expect(midAfter.last == "burst-10099")
+
+        // 3. BuildLog.set(_:truncated:) with < maxLines and truncated == true advances trimGeneration and keeps notice at top.
+        let done = BuildRecord(ref: "default/default/done-1", name: "done", status: "Completed", createdAt: Date())
+        let log3 = BuildLog()
+        log3.set("tail-a\ntail-b\n", truncated: true)
+        buildStore.setRecordForTesting(done, log: log3)
+        pane.select(name: "done-1")
+        pane.detailVC.reload()
+        pane.detailVC.reload()
+        let doneLines = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log3.trimGeneration == 1)
+        #expect(doneLines == [notice, "tail-a", "tail-b"])
+    }
 }

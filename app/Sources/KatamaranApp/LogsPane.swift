@@ -90,6 +90,7 @@ final class LogsViewController: NSViewController, NSSearchFieldDelegate {
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
+        t.tolerance = 0.2
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -101,7 +102,10 @@ final class LogsViewController: NSViewController, NSSearchFieldDelegate {
         reload()
     }
 
-    @objc private func followChanged() { if follow.state == .on { text.scrollToEnd() } }
+    @objc private func followChanged() {
+        text.followsTail = follow.state == .on
+        if follow.state == .on { text.scrollToEnd() }
+    }
 
     func controlTextDidChange(_ obj: Notification) { text.filter = filter.stringValue }
 
